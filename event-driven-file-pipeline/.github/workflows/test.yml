@@ -1,0 +1,75 @@
+name: Test the pipeline
+
+# Run this by hand after Deploy finishes.
+# It uploads one small file (-> Lambda) and one big file (-> Fargate),
+# waits, and prints what landed in DynamoDB.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-south-1
+  TF_DIR: terraform
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Get names from Terraform
+        id: tf
+        working-directory: ${{ env.TF_DIR }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=event-driven-file-pipeline/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" > /dev/null
+          echo "bucket=$(terraform output -raw upload_bucket)" >> "$GITHUB_OUTPUT"
+          echo "table=$(terraform output -raw dynamodb_table)"  >> "$GITHUB_OUTPUT"
+
+      - name: Make test files
+        run: |
+          printf "name,city\nPankaj,Hyderabad\nAsha,Pune\n" > small.csv
+          # 20 MB file - bigger than the 10 MB threshold, so it goes to Fargate
+          head -c 20M /dev/urandom > big.bin
+
+      - name: Upload both files
+        run: |
+          RUN=$GITHUB_RUN_NUMBER
+          aws s3 cp small.csv "s3://${{ steps.tf.outputs.bucket }}/uploads/run-$RUN/small.csv"
+          aws s3 cp big.bin   "s3://${{ steps.tf.outputs.bucket }}/uploads/run-$RUN/big.bin"
+
+      - name: Wait for processing (Fargate takes ~1-2 min to start)
+        run: |
+          RUN=$GITHUB_RUN_NUMBER
+          for i in $(seq 1 20); do
+            DONE=$(aws dynamodb scan --table-name "${{ steps.tf.outputs.table }}" \
+              --filter-expression "begins_with(file_key, :p) AND #s = :d" \
+              --expression-attribute-names '{"#s":"status"}' \
+              --expression-attribute-values "{\":p\":{\"S\":\"uploads/run-$RUN/\"},\":d\":{\"S\":\"DONE\"}}" \
+              --query "Count" --output text)
+            echo "Attempt $i: $DONE of 2 files done"
+            [ "$DONE" = "2" ] && break
+            sleep 15
+          done
+
+      - name: Show results
+        run: |
+          aws dynamodb scan --table-name "${{ steps.tf.outputs.table }}" \
+            --filter-expression "begins_with(file_key, :p)" \
+            --expression-attribute-values "{\":p\":{\"S\":\"uploads/run-$GITHUB_RUN_NUMBER/\"}}" \
+            --output table
